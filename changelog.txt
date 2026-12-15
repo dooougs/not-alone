@@ -1,4 +1,11 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.30
+Date: 2026-12-15
+  Bugfixes:
+    - Builders no longer walk toward blocked spots in dense builds. They pick an open place to stand around the ghost, including the half-tile gaps between rows of pipes and machines, and try other spots before giving up.
+    - Team mates left inside a pipe or machine that was just built next to them are nudged out to the nearest open spot.
+
+---------------------------------------------------------------------------------------------------
 Version: 0.1.29
 Date: 2026-11-19
   Features:
