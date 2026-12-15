@@ -52,6 +52,115 @@ function builder_target_destination(record, target)
   return destination
 end
 
+-- Candidate standing spots hug the target's edges at the usual clearance,
+-- sampled along every side. Each must be somewhere a team mate can actually
+-- stand: in a dense build the side facing the builder is often a solid pipe
+-- or machine, and walking toward it never arrives.
+function find_builder_approach_point(record, target, rejected)
+  local entity = record.entity
+  local surface = entity.surface
+  local box = target.bounding_box
+  local position = entity.position
+  local step = 0.25
+  local best, best_distance
+  local function consider(x, y)
+    for _, point in pairs(rejected) do
+      local dx = point.x - x
+      local dy = point.y - y
+      if dx * dx + dy * dy < BUILDER_APPROACH_REJECT_RADIUS * BUILDER_APPROACH_REJECT_RADIUS then
+        return
+      end
+    end
+    local candidate = {x = x, y = y}
+    local candidate_distance = distance_squared(position, candidate)
+    if (not best_distance or candidate_distance < best_distance)
+      and surface.can_place_entity({name = entity.name, position = candidate, force = entity.force}) then
+      best = candidate
+      best_distance = candidate_distance
+    end
+  end
+  -- Tight clearances reach the half-tile slots between rows of pipes and
+  -- machines; at 0.25 the team mate still stands clear of the footprint, so
+  -- it never blocks the entity it is about to place.
+  for _, clearance in pairs({BUILDER_TARGET_CLEARANCE, 0.5, 0.3, 0.25}) do
+    local left = box.left_top.x - clearance
+    local right = box.right_bottom.x + clearance
+    local top = box.left_top.y - clearance
+    local bottom = box.right_bottom.y + clearance
+    local x = left
+    while x <= right + 0.001 do
+      consider(x, top)
+      consider(x, bottom)
+      x = x + step
+    end
+    local y = top + step
+    while y < bottom - 0.001 do
+      consider(left, y)
+      consider(right, y)
+      y = y + step
+    end
+  end
+  return best
+end
+
+-- The approach spot is chosen once per target and kept until it fails, so
+-- the walk has a fixed goal and stall detection measures real progress.
+function builder_approach_destination(record, target)
+  if target.type == "item-entity" or target.type == "fish" then
+    return builder_target_destination(record, target)
+  end
+  local approach = record.builder_approach
+  if not approach or not approach.target or not approach.target.valid
+    or approach.target ~= target then
+    approach = {target = target, rejected = {}}
+    record.builder_approach = approach
+    approach.point = find_builder_approach_point(record, target, approach.rejected)
+  end
+  return approach.point or builder_target_destination(record, target)
+end
+
+-- Called when the walk to the current spot stalls. Returns true when another
+-- open spot remains to try, false when the target should be given up on.
+function reject_builder_approach(record, target)
+  local approach = record.builder_approach
+  if not approach or approach.target ~= target or not approach.point then
+    return false
+  end
+  approach.rejected[#approach.rejected + 1] = approach.point
+  approach.point = nil
+  if #approach.rejected >= BUILDER_APPROACH_ATTEMPTS then
+    return false
+  end
+  approach.point = find_builder_approach_point(record, target, approach.rejected)
+  return approach.point ~= nil
+end
+
+-- Tracks the walk toward a target's standing spot. Judges stalls by progress
+-- toward that spot, not a frozen position: a unit whose path fails falls back
+-- to wandering, so its position keeps changing while it gets nowhere. A
+-- stalled walk moves on to another open spot first; returns true only once
+-- every spot has failed and the target should be given up on.
+function builder_approach_stalled(record, target, destination)
+  local progress = distance_squared(record.entity.position, destination)
+  if record.builder_approach_progress
+    and progress >= record.builder_approach_progress then
+    record.builder_approach_stalls = (record.builder_approach_stalls or 0) + 1
+    if record.builder_approach_stalls >= 30 then
+      record.builder_approach_progress = nil
+      record.builder_approach_stalls = nil
+      if reject_builder_approach(record, target) then
+        return false
+      end
+      record.builder_approach = nil
+      return true
+    end
+  else
+    record.builder_approach_progress = progress
+    record.builder_approach_stalls = 0
+  end
+  return false
+end
+
 function builder_ghost_standing_position(record, target)
   local box = target.bounding_box
   local position = record.entity.position
@@ -397,6 +506,7 @@ function update_builder(record)
       record.builder_approach_stalls = nil
       local _, revived_entity = target.revive({raise_revive = true})
       if revived_entity then
+        free_team_mates_inside(revived_entity)
         local cargo = get_builder_cargo(record)
         cargo.remove({
           name = record.builder_item.name,
@@ -429,32 +539,19 @@ function update_builder(record)
       -- A ghost the pathfinder cannot reach otherwise pins this builder
       -- forever; give up like the deconstruction path does and let another
       -- job (or a later retry) have a turn.
-      local position = record.entity.position
-      local progress = distance_squared(position, target.position)
-      -- Judge stalls by progress toward the target, not a frozen position:
-      -- a unit whose path fails falls back to wandering (and belts drag
-      -- riders), so its position keeps changing while it gets nowhere.
-      if record.builder_approach_progress
-        and progress >= record.builder_approach_progress then
-        record.builder_approach_stalls = (record.builder_approach_stalls or 0) + 1
-        if record.builder_approach_stalls >= 30 then
-          record.builder_unreachable = record.builder_unreachable or {}
-          record.builder_unreachable[#record.builder_unreachable + 1] = {
-            entity = target,
-            tick = game.tick
-          }
-          record.builder_approach_progress = nil
-          record.builder_approach_stalls = nil
-          record.builder_ghost_attempts = nil
-          record.builder_state = "return-material"
-          stop_team_mate(record)
-          return true
-        end
-      else
-        record.builder_approach_progress = progress
-        record.builder_approach_stalls = 0
+      local destination = builder_approach_destination(record, target)
+      if builder_approach_stalled(record, target, destination) then
+        record.builder_unreachable = record.builder_unreachable or {}
+        record.builder_unreachable[#record.builder_unreachable + 1] = {
+          entity = target,
+          tick = game.tick
+        }
+        record.builder_ghost_attempts = nil
+        record.builder_state = "return-material"
+        stop_team_mate(record)
+        return true
       end
-      move_team_mate(record, builder_target_destination(record, target), 0.2)
+      move_team_mate(record, destination, 0.2)
     end
     return true
   end
@@ -477,27 +574,18 @@ function update_builder(record)
       finish_builder_request(record)
       stop_team_mate(record)
     else
-      local position = record.entity.position
-      local progress = distance_squared(position, target.position)
-      -- Progress-based stall detection: see the move-to-ghost branch.
-      if record.builder_approach_progress
-        and progress >= record.builder_approach_progress then
-        record.builder_approach_stalls = (record.builder_approach_stalls or 0) + 1
-        if record.builder_approach_stalls >= 30 then
-          record.builder_unreachable = record.builder_unreachable or {}
-          record.builder_unreachable[#record.builder_unreachable + 1] = {
-            entity = proxy,
-            tick = game.tick
-          }
-          finish_builder_request(record)
-          stop_team_mate(record)
-          return true
-        end
-      else
-        record.builder_approach_progress = progress
-        record.builder_approach_stalls = 0
+      local destination = builder_approach_destination(record, target)
+      if builder_approach_stalled(record, target, destination) then
+        record.builder_unreachable = record.builder_unreachable or {}
+        record.builder_unreachable[#record.builder_unreachable + 1] = {
+          entity = proxy,
+          tick = game.tick
+        }
+        finish_builder_request(record)
+        stop_team_mate(record)
+        return true
       end
-      move_team_mate(record, builder_target_destination(record, target), 0.2)
+      move_team_mate(record, destination, 0.2)
     end
     return true
   end
@@ -525,7 +613,7 @@ function update_builder(record)
       record.builder_state = nil
       stop_team_mate(record)
     else
-      move_team_mate(record, builder_target_destination(record, target), 0.2)
+      move_team_mate(record, builder_approach_destination(record, target), 0.2)
     end
     return true
   end
@@ -571,37 +659,26 @@ function update_builder(record)
         end
       end
     else
-      local position = record.entity.position
-      local progress = distance_squared(position, target.position)
-      -- Progress-based stall detection: see the move-to-ghost branch.
-      if record.builder_approach_progress
-        and progress >= record.builder_approach_progress then
-        record.builder_approach_stalls = (record.builder_approach_stalls or 0) + 1
-        if record.builder_approach_stalls >= 30 then
-          -- This builder cannot path to the target; release the claim so
-          -- other builders may take it, and skip it for a while ourselves.
-          record.builder_unreachable = record.builder_unreachable or {}
-          record.builder_unreachable[#record.builder_unreachable + 1] = {
-            entity = target,
-            tick = game.tick
-          }
-          record.builder_deconstruction_started = nil
-          record.builder_target = nil
-          record.builder_state = nil
-          record.builder_approach_progress = nil
-          record.builder_approach_stalls = nil
-          stop_team_mate(record)
-          return true
-        end
-      else
-        record.builder_approach_progress = progress
-        record.builder_approach_stalls = 0
+      local destination = builder_approach_destination(record, target)
+      if builder_approach_stalled(record, target, destination) then
+        -- This builder cannot path to the target; release the claim so
+        -- other builders may take it, and skip it for a while ourselves.
+        record.builder_unreachable = record.builder_unreachable or {}
+        record.builder_unreachable[#record.builder_unreachable + 1] = {
+          entity = target,
+          tick = game.tick
+        }
+        record.builder_deconstruction_started = nil
+        record.builder_target = nil
+        record.builder_state = nil
+        stop_team_mate(record)
+        return true
       end
       -- Fish live on unwalkable water: a wide radius lets the pathfinder
       -- stop at the nearest shore tile still within fishing reach.
       local stopping_distance = target.type == "fish"
         and BUILDER_FISHING_DISTANCE - 0.5 or 0.2
-      move_team_mate(record, builder_target_destination(record, target), stopping_distance)
+      move_team_mate(record, destination, stopping_distance)
     end
     return true
   end

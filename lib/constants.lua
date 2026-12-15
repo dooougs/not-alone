@@ -90,6 +90,12 @@ constants.BUILDER_ITEM_PICKUP_DISTANCE = 0.5
 constants.BUILDER_TARGET_CLEARANCE = 0.4
 constants.BUILDER_GHOST_ESCAPE_DISTANCE = 1
 constants.BUILDER_TARGET_INTERACTION_DISTANCE = 0.7
+-- Standing spots tried around one target before it counts as unreachable.
+-- Dense builds (pipes, inserters, machines packed edge to edge) leave only a
+-- few open tiles beside a ghost, so one blocked side must not end the job.
+constants.BUILDER_APPROACH_ATTEMPTS = 4
+-- Spots within this distance of a failed one are skipped with it.
+constants.BUILDER_APPROACH_REJECT_RADIUS = 1
 -- How far a builder's fishing line reaches over water from where it stands;
 -- fish farther than this from any walkable tile cannot be caught.
 constants.BUILDER_FISHING_DISTANCE = 15
