@@ -98,6 +98,45 @@ function repair_manual_loops()
   end
 end
 
+-- The engine places an entity as long as a unit's center stays outside its
+-- footprint, so a team mate standing beside a ghost can end up overlapping
+-- the finished pipe or machine. A unit that overlaps something solid can
+-- never move again (it reports moving_state "stuck" forever), so step it out
+-- to the nearest open spot.
+function free_embedded_team_mate(entity)
+  if not entity.valid or entity.type ~= "unit" then
+    return false
+  end
+  local surface = entity.surface
+  if surface.can_place_entity({name = entity.name, position = entity.position, force = entity.force}) then
+    return false
+  end
+  local free = surface.find_non_colliding_position(entity.name, entity.position, 3, 0.05)
+  if not free then
+    return false
+  end
+  entity.teleport(free)
+  return true
+end
+
+function free_team_mates_inside(placed)
+  if not placed.valid then
+    return
+  end
+  local box = placed.bounding_box
+  for _, unit in pairs(placed.surface.find_entities_filtered({
+    type = "unit",
+    area = {
+      {box.left_top.x - 0.5, box.left_top.y - 0.5},
+      {box.right_bottom.x + 0.5, box.right_bottom.y + 0.5}
+    }
+  })) do
+    if KIND_BY_ENTITY_NAME[unit.name] or unit.name == TEAM_MATE_NAME then
+      free_embedded_team_mate(unit)
+    end
+  end
+end
+
 function rescue_immobile_team_mate(record)
   local entity = record.entity
   if record.command_kind ~= "move" and record.command_kind ~= "attack" then
@@ -123,6 +162,7 @@ function rescue_immobile_team_mate(record)
     record.stall_count = (record.stall_count or 0) + 1
     if record.stall_count >= 30 then
       record.stall_count = 0
+      free_embedded_team_mate(entity)
       record.move_failures = 2
       record.command_kind = nil
       record.command_destination = nil
